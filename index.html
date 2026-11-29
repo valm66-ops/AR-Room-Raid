@@ -264,15 +264,43 @@ function processFrame(pose,{lab,lw,lh,disp,dw,dh}){
   if(V.a>0)for(let k=0;k<n;k++){if(pl[k])continue;const q=D[k]-V.b;tg[k]=q>.5?Math.min(60,Math.max(.3,V.a/q)):60}
   // ...then exact geometry: anything standing on the floor is as far as the spot where it touches the floor.
   // Walls, doorframes and furniture get a sharp, reliable depth per column, and that contact point is an obstacle on the nav map.
+  const cT=new Float32Array(lw),cX=new Float32Array(lw),cY=new Float32Array(lw),cDoor=new Uint8Array(lw);
+  const stamp=++navStamp;
   for(let i=0;i<lw;i++){
-    let contact=0;
-    for(let j=lh-1;j>=0;j--){const k=j*lw+i;
-      if(pl[k]){contact=0;const t=tg[k];navMark(pose.px+dirs[k*3]*t,pose.py+dirs[k*3+1]*t,-1);
-        if(j>0&&!pl[k-lw]){const kk=k-lw;contact=t;
-          if(lab[kk]!==DOOR){const tc=t+.12;navMark(pose.px+dirs[kk*3]*tc,pose.py+dirs[kk*3+1]*tc,3)}}
-        continue}
-      if(contact>0){const mono=tg[k];tg[k]=(mono<60&&mono>contact+1)?mono:contact}
+    let contact=0,run=[];
+    for(let j=lh-1;j>=-1;j--){const k=j*lw+i;
+      if(j>=0&&pl[k]){contact=0;run.push(k);continue}
+      if(run.length){ // a floor run just ended: the thing above it touches the floor here
+        const t=tg[run[run.length-1]];
+        for(const f of run)if(j<0||tg[f]<t-.35)navMark(pose.px+dirs[f*3]*tg[f],pose.py+dirs[f*3+1]*tg[f],-1);
+        run=[];
+        if(j>=0){contact=t;const tc=t+.12,x=pose.px+dirs[k*3]*tc,y=pose.py+dirs[k*3+1]*tc;
+          if(!cT[i]){cT[i]=t;cX[i]=x;cY[i]=y;cDoor[i]=lab[k]===DOOR?1:0}
+          if(lab[k]!==DOOR)navMarkOnce(x,y,3,stamp)}
+      }
+      if(j>=0&&contact>0){const mono=tg[k];tg[k]=(mono<60&&mono>contact+1)?mono:contact}
     }
+  }
+  // walls: join neighbouring contact points into solid segments (no gaps for enemies to slip through)
+  const walls=[];
+  for(let i=0;i+1<lw;i++){if(!cT[i]||!cT[i+1]||cDoor[i]||cDoor[i+1]||Math.abs(cT[i]-cT[i+1])>.45)continue;
+    walls.push([cX[i],cY[i],cX[i+1],cY[i+1]]);const L=Math.hypot(cX[i+1]-cX[i],cY[i+1]-cY[i]),n=Math.max(1,Math.ceil(L/(GR*.5)));
+    for(let q=0;q<=n;q++)navMarkOnce(cX[i]+(cX[i+1]-cX[i])*q/n,cY[i]+(cY[i+1]-cY[i])*q/n,3,stamp)}
+  V.walls=walls;
+  // doorways: a run of columns where the floor goes much deeper than the wall on both sides (open doorway),
+  // or a run labelled door (closed door). Jambs = the wall contact points either side.
+  const nowD=performance.now();
+  for(let i=1;i<lw-1;i++){
+    if(!cT[i-1])continue;
+    let e=i;
+    const deeper=c=>!cT[c]||cT[c]>cT[i-1]+.9;
+    if(deeper(i)){while(e<lw-1&&deeper(e))e++;}
+    else if(cDoor[i]&&!cDoor[i-1]){while(e<lw-1&&cDoor[e])e++;}
+    else continue;
+    if(e>=lw-1||!cT[e]||Math.abs(cT[e]-cT[i-1])>1.2){i=e-1;continue}
+    const ax=cX[i-1],ay=cY[i-1],bx=cX[e],by=cY[e],w=Math.hypot(bx-ax,by-ay);
+    if(w>.45&&w<2.4)addDoorway(ax,ay,bx,by,nowD);
+    i=e-1;
   }
   navRebuild();
   // entrances: door bases + deep floor (hallways), stored as world landmarks
@@ -298,6 +326,17 @@ function processFrame(pose,{lab,lw,lh,disp,dw,dh}){
 /* ---------- nav map: floor seen = free, wall/furniture contact = blocked ---------- */
 const GR=.25,GN=160,GO=GN/2,nav=new Int8Array(GN*GN),blk=new Uint8Array(GN*GN);
 const cellOf=(x,y)=>{const i=Math.floor(x/GR)+GO,j=Math.floor(y/GR)+GO;return(i<0||j<0||i>=GN||j>=GN)?-1:j*GN+i};
+let navStamp=0;const navSeen=new Uint32Array(GN*GN);
+function navMarkOnce(x,y,v,st){const c=cellOf(x,y);if(c<0||navSeen[c]===st)return;navSeen[c]=st;nav[c]=Math.max(-8,Math.min(8,nav[c]+v))}
+const doorways=[];
+function addDoorway(ax,ay,bx,by,now){
+  const mx=(ax+bx)/2,my=(ay+by)/2;
+  for(const d of doorways){if(Math.hypot(d.mx-mx,d.my-my)<.8){
+    // keep jamb order consistent before averaging
+    if(Math.hypot(d.ax-ax,d.ay-ay)>Math.hypot(d.ax-bx,d.ay-by)){[ax,bx]=[bx,ax];[ay,by]=[by,ay]}
+    d.ax=d.ax*.7+ax*.3;d.ay=d.ay*.7+ay*.3;d.bx=d.bx*.7+bx*.3;d.by=d.by*.7+by*.3;d.mx=(d.ax+d.bx)/2;d.my=(d.ay+d.by)/2;d.t=now;d.n++;return}}
+  doorways.push({ax,ay,bx,by,mx,my,t:now,n:1});if(doorways.length>20)doorways.shift();
+}
 function navMark(x,y,v){const c=cellOf(x,y);if(c<0)return;nav[c]=Math.max(-8,Math.min(8,nav[c]+v))}
 function navRebuild(){blk.fill(0);for(let c=0;c<GN*GN;c++)if(nav[c]>2){blk[c]=2;const i=c%GN,j=(c/GN)|0;
   for(let dj=-1;dj<=1;dj++)for(let di=-1;di<=1;di++){const a=i+di,b=j+dj;if(a>=0&&b>=0&&a<GN&&b<GN&&!blk[b*GN+a])blk[b*GN+a]=1}}}
@@ -329,6 +368,11 @@ function steer(e,tx,ty,dt){
 }
 function entrances(){
   const now=performance.now(),c=[];
+  for(const d of doorways){if(now-d.t>120000||d.n<2)continue;
+    let nx=-(d.by-d.ay),ny=d.bx-d.ax;const nl=Math.hypot(nx,ny);nx/=nl;ny/=nl;
+    if(nx*(d.mx-P.x)+ny*(d.my-P.y)<0){nx=-nx;ny=-ny}            // normal pointing away from the player
+    if(Math.hypot(d.mx-P.x,d.my-P.y)<1.6)continue;
+    c.push({p:{x:d.mx+nx*.9,y:d.my+ny*.9},k:'doorway',w:5,wp:{x:d.mx,y:d.my}})}
   for(const m of marks){if(now-m.t>120000)continue;const r=Math.hypot(m.x-P.x,m.y-P.y);if(r<1.8)continue;
     let wp=null;
     if(m.k==='hall'){let bd=1e9;for(const d of marks){if(d.k!=='door'||now-d.t>120000)continue;
@@ -353,7 +397,7 @@ function buildOcc(fr,ed){
   for(let k=0;k<lw*lh;k++)if(lab[k]!==FLOOR&&tg[k]<ed-.15){o[k*4+3]=255;any=true}
   if(!any)return false;maskCtx.putImageData(im,0,0);return true;
 }
-window.__vision={V,processFrame,snapPose,marks,pickSpawn,P,get TR(){return TR},get st(){return st},blk,cellOf,findPath};
+window.__vision={V,processFrame,snapPose,marks,pickSpawn,P,get TR(){return TR},get st(){return st},blk,cellOf,findPath,doorways};
 
 /* ---------- walking: visual SLAM (AlvaAR, GPL-3) gives position ---------- */
 const TR={alva:null,w:0,h:0,s:0,prev:null,miss:0,n:0,fps:0,state:'off',err:'',last:0,cal:0};
@@ -441,7 +485,8 @@ function nextWave(){
 function spawn(){
   const s=st,n=s.wave,spread=n===1?.9:n===2?1.8:Math.PI;
   const pk=pickSpawn();let x,y,wp=null;
-  if(pk){const rx=pk.p.x-P.x,ry=pk.p.y-P.y,j=(Math.random()-.5)*(pk.k==='door'?.25:.5),r=Math.hypot(rx,ry),ux=rx/r,uy=ry/r,f=pk.k==='door'?1.04:.95;x=P.x+rx*f-uy*j;y=P.y+ry*f+ux*j;wp=pk.wp?{x:pk.wp.x,y:pk.wp.y}:null}
+  if(pk&&pk.k==='doorway'){x=pk.p.x;y=pk.p.y;wp={x:pk.wp.x,y:pk.wp.y}}
+  else if(pk){const rx=pk.p.x-P.x,ry=pk.p.y-P.y,j=(Math.random()-.5)*(pk.k==='door'?.25:.5),r=Math.hypot(rx,ry),ux=rx/r,uy=ry/r,f=pk.k==='door'?1.04:.95;x=P.x+rx*f-uy*j;y=P.y+ry*f+ux*j;wp=pk.wp?{x:pk.wp.x,y:pk.wp.y}:null}
   else{const a=heading()+(Math.random()*2-1)*spread;x=P.x+Math.cos(a)*3.5;y=P.y+Math.sin(a)*3.5}
   const drone=n>=2&&Math.random()<Math.min(.45,.12*n);
   s.enemies.push({type:drone?'drone':'grunt',x,y,wp,z:0,hp:drone?1:3,spawn:.9,
@@ -605,6 +650,18 @@ function drawWorld(){
     ctx.fillStyle='rgba(255,59,47,.55)';
     {const ci=Math.floor(P.x/GR)+GO,cj=Math.floor(P.y/GR)+GO;for(let j=Math.max(0,cj-32);j<Math.min(GN,cj+32);j++)for(let i=Math.max(0,ci-32);i<Math.min(GN,ci+32);i++){if(blk[j*GN+i]!==2)continue;
       const q=proj((i-GO+.5)*GR,(j-GO+.5)*GR,-EYE);if(!q||q.d>9)continue;const r=Math.max(1.5,F*.05/q.d);ctx.fillRect(q.x-r,q.y-r*.4,r*2,r*.8)}}
+    const Z0=-EYE,Z1=-EYE+2;
+    const seg=(x1,y1,z1,x2,y2,z2)=>{const a=proj(x1,y1,z1),b=proj(x2,y2,z2);if(a&&b){ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y)}};
+    if(V.walls){ctx.strokeStyle='rgba(255,70,200,.9)';ctx.lineWidth=2.5;ctx.beginPath();for(const w of V.walls){seg(w[0],w[1],Z0,w[2],w[3],Z0)}ctx.stroke();
+      ctx.strokeStyle='rgba(255,70,200,.35)';ctx.lineWidth=1.5;ctx.beginPath();for(const w of V.walls){seg(w[0],w[1],Z1,w[2],w[3],Z1)}ctx.stroke()}
+    for(const d of doorways){if(now-d.t>120000)continue;const ok=d.n>=2;
+      ctx.strokeStyle=ok?'#39ff6a':'rgba(57,255,106,.45)';ctx.lineWidth=ok?4:2;ctx.beginPath();
+      seg(d.ax,d.ay,Z0,d.ax,d.ay,Z1);seg(d.bx,d.by,Z0,d.bx,d.by,Z1);seg(d.ax,d.ay,Z1,d.bx,d.by,Z1);seg(d.ax,d.ay,Z0,d.bx,d.by,Z0);ctx.stroke();
+      const q=proj(d.mx,d.my,Z1+.15);if(q){ctx.font='700 13px "Chakra Petch",sans-serif';ctx.textAlign='center';ctx.lineWidth=3;ctx.strokeStyle='rgba(0,0,0,.7)';
+        const tx='DOORWAY '+Math.hypot(d.bx-d.ax,d.by-d.ay).toFixed(1)+'m';ctx.strokeText(tx,q.x,q.y);ctx.fillStyle='#39ff6a';ctx.fillText(tx,q.x,q.y)}}
+    if(st){ctx.strokeStyle='rgba(255,220,40,.9)';ctx.lineWidth=2;ctx.setLineDash([6,6]);ctx.beginPath();
+      for(const e of st.enemies){if(e.st==='dead'||!e.path||!e.path.length)continue;let px=e.x,py=e.y;for(const p of e.path){seg(px,py,Z0,p.x,p.y,Z0);px=p.x;py=p.y}}
+      ctx.stroke();ctx.setLineDash([])}
     for(const p of marks){if(now-p.t>120000)continue;const col=p.k==='door'?'#ff9628':'#3fd0ff';const q=proj(p.x,p.y,-EYE);if(!q)continue;const r=Math.max(4,F*.12/q.d);
       ctx.strokeStyle=col;ctx.lineWidth=2;ctx.beginPath();ctx.ellipse(q.x,q.y,r,r*.3,0,0,7);ctx.stroke()}}
   if(!st)return;
@@ -635,7 +692,12 @@ function drawWorld(){
   for(const p of st.parts){const q=proj(p.x,p.y,p.z);if(!q)continue;const s=Math.min(9,Math.max(1.5,F*.045/q.d));ctx.globalAlpha=Math.min(1,p.life*2);ctx.fillStyle=p.col;ctx.fillRect(q.x-s/2,q.y-s/2,s,s)}
   ctx.globalAlpha=1;
 }
+function drawLegend(){
+  ctx.font='500 12px "Chakra Petch",sans-serif';ctx.textAlign='left';ctx.lineWidth=3;ctx.strokeStyle='rgba(0,0,0,.8)';
+  [['#39ff6a','doorway'],['#ff46c8','wall'],['#ffdc28','enemy route'],['#ff3b2f','blocked'],['#3fd0ff','floor / hallway'],['#ff9628','door']].forEach(([c,t],i)=>{const y=H-178-i*17;ctx.fillStyle=c;ctx.fillRect(W-128,y-9,11,11);ctx.strokeText(t,W-112,y+1);ctx.fillStyle='#fff';ctx.fillText(t,W-112,y+1)});
+}
 function drawHUD(t){
+  if(V.show&&V.frame)drawLegend();
   const s=st,cx=W/2,cy=H/2,m=Math.min(W,H)/400,h=heading();
   // edge arrows
   let L=0,Rt=0;
